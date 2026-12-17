@@ -2,9 +2,9 @@
 
 Code for the Rangeland Mapping and Monitoring applications developed by the SERVIR Applied Sciences Team (AST) at New Mexico State University (Savanna Lab).
 
-**Project:** Supporting Index-Based Livestock Insurance Initiatives (IBLI) in East and Southern Africa through Earth Observation for Forage Biomass and Associated Risk Factors
-**Award:** NASA SERVIR Applied Sciences Team, 80NSSC23K0179 (2023–2026)
-**PI:** Julius Y. Anchang. **Co-Is:** M. Njoki Kahiu, Niall P. Hanan. **Graduate student:** Simon Maina.
+- **Project:** Supporting Index-Based Livestock Insurance Initiatives (IBLI) in East and Southern Africa through Earth Observation for Forage Biomass and Associated Risk Factors
+- **Award:** NASA SERVIR Applied Sciences Team, 80NSSC23K0179 (2023–2026)
+- **Team:** Julius Y. Anchang (PI); M. Njoki Kahiu and Niall P. Hanan (Co-Is); Simon Maina (graduate student)
 
 ## What is here
 
@@ -13,7 +13,6 @@ Code for the Rangeland Mapping and Monitoring applications developed by the SERV
 | [`earth_engine/EPOCHAL_WC`](earth_engine/EPOCHAL_WC) | Annual (epochal) woody canopy cover for Africa at 500 m from MODIS NBAR, trained on high-resolution reference cover maps |
 | [`earth_engine/LAI`](earth_engine/LAI) | Partitioning of satellite leaf area index (LAI) into woody and herbaceous (forage) LAI, plus a ward-level IBLI dashboard for Kenya |
 | [`earth_engine/DEGRAD`](earth_engine/DEGRAD) | Maps of long-term vegetation trends and RESTREND land degradation analysis |
-| [`train_epochal_model.ipynb`](train_epochal_model.ipynb) | Colab notebook setup for training the epochal woody cover model outside Earth Engine |
 
 The `earth_engine` scripts are a copy of the Google Earth Engine repository `users/savannalabnmsu/ANCHANG_SERVIR_AST4` (snapshot of September 2025). File names match the Earth Engine repository, so the `require()` paths inside the scripts still work when run in the Earth Engine Code Editor.
 
