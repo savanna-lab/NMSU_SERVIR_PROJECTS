@@ -1,0 +1,95 @@
+/**** Start of imports. If edited, may not auto-convert in the playground. ****/
+var res_lin = ee.Image("projects/nmsu-savannalab-main/assets/trends/linear_residual_sensS"),
+    res_quad = ee.Image("projects/nmsu-savannalab-main/assets/trends/quad_residual_sensS"),
+    res_log = ee.Image("projects/nmsu-savannalab-main/assets/trends/log_residual_sensS"),
+    model_select = ee.Image("projects/nmsu-savannalab-main/assets/trends/npp_rain_model"),
+    npp_trend = ee.Image("projects/nmsu-savannalab-main/assets/trends/npp_sensS"),
+    tp_lin = ee.Image("projects/nmsu-savannalab-main/assets/trends/linear_meanWeightedSenSlope"),
+    tp_quad = ee.Image("projects/nmsu-savannalab-main/assets/trends/quad_meanWeightedSenSlope"),
+    tp_log = ee.Image("projects/nmsu-savannalab-main/assets/trends/log_meanWeightedSenSlope"),
+    dsl_lin = ee.Image("projects/nmsu-savannalab-main/assets/trends/dSL_linear"),
+    dsl_log = ee.Image("projects/nmsu-savannalab-main/assets/trends/dSL_log"),
+    dss_lin = ee.Image("projects/nmsu-savannalab-main/assets/trends/dSS_linear"),
+    dss_log = ee.Image("projects/nmsu-savannalab-main/assets/trends/dSS_log"),
+    ecoregion = ee.FeatureCollection("RESOLVE/ECOREGIONS/2017"),
+    mask = ee.Image("projects/nmsu-savannalab-main/assets/trends/dryland_mask"),
+    countries = ee.FeatureCollection("projects/nmsu-savannalab-main/assets/shapefiles/World_Countries_Generalized"),
+    geometry = /* color: #d63000 */ee.Geometry.MultiPoint(
+        [[37.622720908997124, 0.4050199933746659],
+         [37.588319211432086, 0.06594805893569498],
+         [36.71658209562622, 1.018939128620973],
+         [36.081225210905444, 0.7039644838381096],
+         [35.889100664038764, 1.502149669103117],
+         [34.85951437437313, 3.6788352675665026],
+         [45.24672760303395, 7.267346913442921],
+         [109.86705539311734, 36.31344115446481]]);
+/***** End of imports. If edited, may not auto-convert in the playground. *****/
+//change basemap to all white
+var changeBaseMap = require('users/savannalabnmsu/misc:removeMapIcons_light.js')
+changeBaseMap.allWhite(Map)
+var aoi = ee.Geometry.BBox(-180,-45,180,45)
+
+var ai = ee.Image("projects/sat-io/open-datasets/global_ai/global_ai_yearly").divide(10000);
+//var aridity_index_monthly = ee.Image("projects/sat-io/open-datasets/global_ai/global_ai_monthly")
+
+var ai_mask = ai.gt(0.03).and(ai.lte(0.65))
+//Map.addLayer(ai_mask,{},'aridty')
+
+Map.addLayer(model_select,{min:0,max:3, palette:['grey','green','blue','red']},'bestmodel')
+
+//combine restrends
+
+var resLin = res_lin.select(0).gt(0).updateMask(res_lin.select(1).lt(0.1))
+var resQuad = res_quad.select(0).gt(0).updateMask(res_quad.select(1).lt(0.1))
+var resLog = res_log.select(0).gt(0).updateMask(res_log.select(1).lt(0.1))
+
+var resT =  resLin.where(model_select.eq(2),resQuad)
+                  .where(model_select.eq(3),resLog)
+                  .updateMask(model_select.gt(0))
+
+Map.addLayer(resT,{min:0, max:1, palette:['red','blue']},'comined restrend')
+
+
+
+
+Map.addLayer(countries.style({color:'000000',fillColor:'00000000',width:0.5}),{},'countries')
+
+// Load the raster images for woody and herbaceous trends.
+// (Replace these with the actual asset IDs or image objects.)
+var woodyTrend = dsl_lin//ee.Image("users/your_username/woodyTrend");
+var herbTrend  = dss_lin//ee.Image("users/your_username/herbTrend");
+
+// For pixels with non-significant changes (masked), assign a value of 0.
+var woody = woodyTrend.select(0).gt(0).updateMask(woodyTrend.select(1).abs().gt(1.9))
+var herb  = herbTrend.select(0).gt(0).updateMask(herbTrend.select(1).abs().gt(1.9))
+
+// Create a combined vegetation change category using conditional logic.
+// Here, positive values indicate increase and negative values indicate decrease.
+// If a pixel is masked (i.e., not statistically significant), it has been set to 0.
+var vegCategory = woody.expression(
+  "(woody > 0 ? (herb > 0 ? 1 : (herb < 0 ? 4 : 2)) : " +
+  "(woody < 0 ? (herb > 0 ? 5 : (herb < 0 ? 8 : 6)) : " +
+  "(herb > 0 ? 3 : (herb < 0 ? 7 : 0))))",
+  {
+    'woody': woody,
+    'herb': herb
+  }
+);
+
+// Define visualization parameters with the specified palette.
+var visParams = {
+  min: 0,
+  max: 8,
+  palette: ['grey', 'blue', 'green', 'orange', 'lightgreen', 'yellow', 'red', 'pink', 'brown']
+};
+
+// Center the map over an area of interest (modify the coordinates as needed).
+Map.setCenter(0, 0, 3);
+
+// Add the classified thematic layer to the map.
+Map.addLayer(vegCategory, visParams, 'Vegetation Change Categories');
+
+// (Optional) Print the image to the console for inspection.
+print('Vegetation Change Categories Image', vegCategory);
+
+

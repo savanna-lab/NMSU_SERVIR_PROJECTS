@@ -1,0 +1,191 @@
+// ======================= CONFIG =======================
+var COLLECTION_ID = 'projects/nmsu-savannalab-main/assets/epochal_woodycover/modiscover_pt2'; //
+var BAND          = 'cover'; // percent (0–100).
+var SCALE_M       = 500;
+
+// Palette (low -> high): light to dark green; good for % woody cover.
+var PALETTE = [
+  'f7fcf5','e5f5e0','c7e9c0','a1d99b','74c476','41ab5d','238b45','006d2c','00441b'
+];
+
+// Visualization
+var VIS = {min: 0, max: 100, palette: PALETTE};
+
+// Optional: crosshair cursor helps with clicking.
+Map.style().set('cursor', 'crosshair');
+
+// =================== GEOMETRY (AFRICA) =================
+var africa = ee.FeatureCollection('USDOS/LSIB_SIMPLE/2017')
+  .filter(ee.Filter.eq('wld_rgn', 'Africa'))
+  //.geometry();
+
+// =================== LOAD COLLECTION ===================
+var icRaw = ee.ImageCollection(COLLECTION_ID).select(BAND);
+print(icRaw)
+//==============CREATE SMOOTH COLELCTION USING SAVITZY GOLAY FILTER================//
+
+var SGfilter = require('users/savannalabnmsu/misc:SG_filter')
+var icSmooth = ee.ImageCollection.fromImages(SGfilter.SG_filter(icRaw,'cover',7))
+
+
+// ---------- PARAMETERS ----------
+var WINDOW = 7;                         // your SG window
+var HALF   = (WINDOW - 1) / 2;          // 3 when WINDOW=7
+var SMOOTH_BAND_NAME = 'smooth';        // band name for smoothed
+var RAW_BAND_NAME    = 'raw';
+
+// Sort & add 'year' to both collections
+var icRawY = icRaw.sort('system:time_start').map(function(img){
+  return img.set('year', ee.Date(img.get('system:time_start')).get('year'));
+});
+
+// NOTE: If your SG module preserves time_start, this works directly.
+
+var icSmoothY = icSmooth.sort('system:time_start').map(function(img){
+  return img.set('year', ee.Date(img.get('system:time_start')).get('year'));
+});
+
+// Left-join SG onto RAW by 'year'
+var byYear = ee.Filter.equals({leftField: 'year', rightField: 'year'});
+var saveFirst = ee.Join.saveFirst('sg');
+var joined = saveFirst.apply(icRawY, icSmoothY, byYear);
+
+// For each RAW image: if we have an SG match, use it.
+// Otherwise (edges), fall back to a local moving MEAN over +/- HALF years.
+var pairedIC = ee.ImageCollection(joined.map(function(img){
+  img = ee.Image(img);                       // left image (RAW)
+  var year = ee.Number(img.get('year'));
+
+  // Try to get matched SG image
+  var match = ee.Image(img.get('sg'));      // may be null at edges
+
+  // Fallback: moving mean over +/- HALF years of RAW
+  var fallback = icRawY
+    .filter(ee.Filter.rangeContains('year', year.subtract(HALF), year.add(HALF)))
+    .mean();
+
+  var smoothImg = ee.Image(ee.Algorithms.If(match, match.select(BAND), fallback))
+      .rename(SMOOTH_BAND_NAME);
+
+  return img.select(BAND).rename(RAW_BAND_NAME)
+            .addBands(smoothImg)
+            .copyProperties(img, img.propertyNames())
+            .set('system:time_start', img.get('system:time_start'));
+}));
+
+print('combined:',pairedIC)
+
+// =================== UI PANELS =========================
+
+// Gather distinct sorted years (client-side list for UI)
+var years = ee.List(pairedIC.aggregate_array('year')).distinct().sort();
+var yearsStr = years.map(function(y){ return ee.Number(y).format('%.0f'); });
+print(yearsStr)
+
+//Control panel 
+var controlPanel = ui.Panel({style: {width: '480px'}});
+var title = ui.Label('Africa Woody Cover (500 m)',
+  {fontWeight: 'bold', fontSize: '16px', margin: '0 0 6px 0'});
+controlPanel.add(title);
+
+// Year selector
+var yearSelect = ui.Select({placeholder: 'Loading years…'});
+controlPanel.add(ui.Label('Year'));
+controlPanel.add(yearSelect);
+
+// Chart panel
+var chartPanel = ui.Panel({style: {width: '480px'}});
+chartPanel.add(ui.Label('Time series at clicked point',
+  {fontWeight: 'bold', margin: '8px 0 6px 0'}));
+chartPanel.add(ui.Label('Click anywhere on the map to update the chart.',
+  {fontSize: '11px', color: 'gray'}));
+controlPanel.add(chartPanel)
+
+// Legend (compact bins for readability)
+var legend = ui.Panel({style: {position: 'bottom-left', padding: '8px'}});
+legend.add(ui.Label('Woody cover (%)', {fontWeight: 'bold'}));
+var binEdges = [0, 10, 25, 50, 75, 100];
+var binColors = [PALETTE[0], PALETTE[2], PALETTE[4], PALETTE[6], PALETTE[8]];
+for (var i = 0; i < binColors.length; i++) {
+  var row = ui.Panel({layout: ui.Panel.Layout.flow('horizontal')});
+  var box = ui.Label('', {backgroundColor: '#' + binColors[i], padding: '8px', margin: '0'});
+  var label = ui.Label(
+    (binEdges[i]) + (i < binColors.length - 1 ? '–' + (binEdges[i+1]) : '+'),
+    {margin: '0 0 0 6px'}
+  );
+  row.add(box);
+  row.add(label);
+  legend.add(row);
+}
+
+// Add panels to the map
+ui.root.insert(0, controlPanel);
+Map.widgets().set(0,legend);
+
+// Center on Africa
+Map.centerObject(africa, 3);
+
+// =================== HELPERS ===========================
+function updateMapForYear(year) {
+  Map.layers().reset();
+  var img = pairedIC.filter(ee.Filter.eq('year', ee.Number.parse(year))).mosaic();
+  Map.addLayer(img.select(RAW_BAND_NAME), VIS, RAW_BAND_NAME+' Woody cover '+year);
+  //Map.addLayer(img.select(SMOOTH_BAND_NAME), VIS, SMOOTH_BAND_NAME+' Woody cover '+year);
+  // Map.widgets().set(0,legend); // keep legend visible after reset
+}
+
+function plotTimeSeries(point) {
+  var chart = ui.Chart.image.series({
+      imageCollection: pairedIC.select([RAW_BAND_NAME, SMOOTH_BAND_NAME]),
+      region: point,
+      reducer: ee.Reducer.mean(),
+      scale: SCALE_M,
+      xProperty: 'system:time_start'
+    })
+    .setChartType('LineChart')
+    .setOptions({
+      title: 'Woody cover (%) — raw vs. smooth',
+      hAxis: {title: 'Year'},
+      vAxis: {title: 'Percent', viewWindow: {min: 0, max: 100}},
+      lineWidth: 2,
+      pointSize: 3,
+      series: {
+        0: {labelInLegend: 'Raw'},
+        1: {labelInLegend: 'Smooth'}
+      }
+    });
+
+  chartPanel.widgets().set(2, chart);
+}
+
+
+
+
+// =================== WIRE UP UI ========================
+yearsStr.evaluate(function(list){
+  if (!list || list.length === 0) {
+    yearSelect.items([]);
+    yearSelect.setPlaceholder('No years found');
+    return;
+  }
+  yearSelect.items().reset(list);
+  var latest = list[list.length - 1];
+  yearSelect.setValue(latest, false);
+  updateMapForYear(latest);
+});
+
+// Update map when year changes
+yearSelect.onChange(function(y){
+  updateMapForYear(y);
+});
+
+
+// Click to chart
+var clickMarker;
+Map.onClick(function(coords) {
+  var pt = ee.Geometry.Point([coords.lon, coords.lat]);
+  if (clickMarker) Map.layers().remove(clickMarker);
+  clickMarker = ui.Map.Layer(pt.buffer(SCALE_M).bounds(), {color: '000000'}, 'Selected point', true, 0.7);
+  Map.layers().add(clickMarker);
+  plotTimeSeries(pt);
+});

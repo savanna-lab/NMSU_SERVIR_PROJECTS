@@ -1,0 +1,379 @@
+/************* DATA & USER SETTINGS *************/
+var wards = ee.FeatureCollection('projects/nmsu-savannalab-main/assets/shapefiles/kenya_wards');
+
+// LAI sources
+var BU_LAI = ee.ImageCollection('projects/sat-io/open-datasets/BU_LAI_FPAR/wgs_500m_8d'); // 2000–2022, 8d, 500m
+var VIIRS_LAI = ee.ImageCollection('NASA/VIIRS/002/VNP15A2H');                             // 2012–present, 8d, 500m
+
+// 30-yr mean annual precipitation (mm)
+var P_MEAN_ASSET = 'projects/nmsu-savannalab-main/assets/MAP_GLOBAL_1991_2020';
+
+// Woody cover as ImageCollection with per-year images
+var WOODY_COVER_COLL = ee.ImageCollection('projects/nmsu-savannalab-main/assets/epochal_woodycover/modiscover_pt2');
+
+// Analysis bounds (broad EAOI for fast prefiltering; map/metrics always use ward geometry)
+var AOI = ee.Geometry.Polygon(
+  [[[30, 15],[30, -5],[50, -5],[50, 15]]], null, false
+);
+
+// Years and quarters
+var DIST_YEARS = ee.List.sequence(2016, 2025);              // 10-year distribution window
+var UI_YEARS   = ['2020', '2021', '2022', '2023', '2024', '2025'];      // UI: last 5 years + 2025
+var QUARTERS_ALL = ['Q1','Q2','Q3','Q4'];
+
+/************* HELPERS: DATA PREP *************/
+// BU LAI band -> 'LAI'
+function pickBUlai(img) {
+  var b = img.bandNames();
+  var name = ee.String(ee.Algorithms.If(b.contains('LAI'), 'LAI',
+               ee.Algorithms.If(b.contains('Lai'), 'Lai', 'LAI')));
+  return img.select([name]).rename('LAI').updateMask(img.select([name]).gte(0));
+}
+
+// VIIRS: keep clear/probably clear/probably cloudy; remove snow/ice; band 'Lai' -> 'LAI' (no scaling)
+function viirsMaskAndScale(img) {
+  var lai = img.select('Lai').rename('LAI');
+  var extra = img.select('FparExtra_QC');
+  var cloudsOk = extra.bitwiseAnd(3).lte(2);             // bits 0–1 in {0,1,2}
+  var noSnow   = extra.rightShift(6).bitwiseAnd(1).eq(0);// bit 6 == 0
+  return lai.updateMask(cloudsOk.and(noSnow));
+}
+
+function getWoodyCover(year) {
+  // expects an image per year in collection; unmask to 0% woody
+  year = ee.Number.parse(year)
+  return ee.Image(WOODY_COVER_COLL.filter(ee.Filter.calendarRange(year,year,'year')).first()).unmask(0);
+}
+
+function laiCollectionForYear(y) {
+  y = ee.Number.parse(y)
+  var start = ee.Date.fromYMD(y,1,1), end = start.advance(1,'year');
+  var src = (y <= 2022) ? BU_LAI.map(pickBUlai) : VIIRS_LAI.map(viirsMaskAndScale);
+  return src.filterDate(start, end).filterBounds(AOI).map(function(im){ return im.clip(AOI); });
+}
+
+// Partition parameters (your formulas)
+function partitionParams(woodPct, precipMean) {
+  var wc = woodPct.divide(100.0);
+  var base = precipMean.multiply(0.0031).add(0.2286);
+  var canopy = base.max(1).min(6.4);
+  canopy = canopy.where(precipMean.lte(101), 0);
+  var laiwmax = canopy.multiply(wc).rename('LAIwmax');
+  var tchange = laiwmax.multiply(8.0/14.0).rename('TreeChange');
+  return laiwmax.addBands(tchange);
+}
+
+// Stateful partition through time
+function partitionIC(laiIC, laiwmax, tchange) {
+  laiwmax = laiwmax.unmask(0).toFloat();
+  tchange = tchange.unmask(0).toFloat();
+
+  laiIC = laiIC.sort('system:time_start').map(function(im){ return im.select('LAI').toFloat(); });
+
+  var list = laiIC.toList(laiIC.size());
+  var n = list.size();
+
+  var init = ee.Dictionary({ out: ee.List([]), prevTree: ee.Image.constant(0).toFloat() });
+
+  var result = ee.List.sequence(0, n.subtract(1)).iterate(function(i, state){
+    i = ee.Number(i);
+    state = ee.Dictionary(state);
+
+    var prevTree = ee.Image(state.get('prevTree')).toFloat();
+    var lai      = ee.Image(list.get(i)).toFloat();
+    var cap      = laiwmax;
+    var grow     = prevTree.add(tchange);
+    var tree_le  = ee.Image(ee.Algorithms.If(i.eq(0), lai, grow.min(lai)));
+    var tree     = tree_le.where(lai.gt(cap), cap).rename('LAI_tree').updateMask(lai.mask());
+    var grass    = lai.subtract(tree).max(0).rename('LAI_grass').updateMask(lai.mask());
+
+    var outImg = lai.rename('LAI').addBands([tree, grass]).copyProperties(lai, ['system:time_start']);
+
+    return ee.Dictionary({ out: ee.List(state.get('out')).add(outImg), prevTree: tree });
+  }, init);
+
+  return ee.ImageCollection(ee.List(ee.Dictionary(result).get('out')));
+}
+
+// Quarter windows
+function quarterRange(year, q) {
+  year = ee.Number.parse(year)
+  var m = (q === 'Q1') ? 1 : (q === 'Q2') ? 4 : (q === 'Q3') ? 7 : 10;
+  var start = ee.Date.fromYMD(year, m, 1);
+  var end   = start.advance(3, 'month');
+  return [start, end];
+}
+
+// Quarterly composites (median of LAI, LAI_tree, LAI_grass)
+function quarterlyCompositeFor(year, q, wardGeom, pMeanImg) {
+  var laiIC  = laiCollectionForYear(year);
+  var wood   = getWoodyCover(year);
+  var params = partitionParams(wood, pMeanImg);
+  var parts  = partitionIC(laiIC, params.select('LAIwmax'), params.select('TreeChange'));
+
+  var win = quarterRange(year, q);
+  var comp = parts.filterDate(win[0], win[1]).median()
+                  .rename(['LAI', 'LAI_tree', 'LAI_grass'])
+                  .clip(wardGeom);
+  return comp;
+}
+
+/************* HELPERS: METRICS & PERCENTILES *************/
+function wardMeans(image, geom) {
+  return image.reduceRegion({
+    reducer: ee.Reducer.mean().forEachBand(image),
+    geometry: geom, scale: 500, maxPixels: 1e13
+  });
+}
+
+// build year list for distribution for a given quarter (skip 2025 Q3/Q4)
+function distYearsForQuarter(q) {
+  return ee.List(DIST_YEARS).filter(ee.Filter.notNull([0])) // no-op, keeps server-side list
+    .filter(ee.Filter.expression(
+      "(q != 'Q3' && q != 'Q4') || (year != 2025)",
+      {q: q, year: ee.Number(0)}   // placeholder; we’ll handle skip in map()
+    ));
+}
+
+// Create FC of 10-year ward-mean for the selected quarter
+function buildQuarterSeries(q, wardGeom, pMeanImg) {
+  var years = ee.List(DIST_YEARS);
+
+  // map over years, skipping 2025 Q3/Q4
+  var feats = years.map(function(y){
+    y = ee.Number(y);
+    var skip = (q === 'Q3' || q === 'Q4') && y.eq(2025);
+    return ee.Feature(ee.Algorithms.If(skip,
+      null,
+      ee.Feature(null, wardMeans(quarterlyCompositeFor(y, q, wardGeom, pMeanImg), wardGeom)
+        .set('year', y)
+      )
+    ));
+  });
+
+  // remove nulls
+  feats = ee.List(feats).filter(ee.Filter.notNull(['type']).not()); // crude null filter
+  var fc = ee.FeatureCollection(feats);
+
+  // Sometimes the above null filter is picky; fallback:
+  fc = fc.filter(ee.Filter.notNull(['LAI', 'LAI_tree', 'LAI_grass']));
+
+  return fc.sort('year');
+}
+
+// percentile rank (average rank for ties): ((#<) + 0.5*(#=)) / N * 100
+function percentileRank(value, list) {
+  list = ee.List(list);
+  var result = list.iterate(function(x, acc){
+    acc = ee.Dictionary(acc);
+    var lt = ee.Number(acc.get('lt')).add(ee.Number(x).lt(value));
+    var eq = ee.Number(acc.get('eq')).add(ee.Number(x).eq(value));
+    return ee.Dictionary({lt: lt, eq: eq});
+  }, ee.Dictionary({lt: 0, eq: 0}));
+  result = ee.Dictionary(result);
+  var lt = ee.Number(result.get('lt'));
+  var eq = ee.Number(result.get('eq'));
+  var n  = ee.Number(list.length());
+  return lt.add(eq.multiply(0.5)).divide(n).multiply(100);
+}
+
+/************* UI *************/
+ui.root.clear();
+var map = ui.Map();
+map.setOptions('SATELLITE');
+map.setControlVisibility({layerList: true, zoomControl: true});
+
+// Panels
+var controlPanel = ui.Panel({style: {width: '380px'}});
+var infoPanel    = ui.Panel({style: {padding: '8px'}});
+controlPanel.add(ui.Label('LAI Partitioning Dashboard (2016–2025)', {fontWeight: 'bold', fontSize: '16px'}));
+
+// Ward selector
+var wardNames = wards.aggregate_array('ward').distinct().sort().getInfo();
+var wardSelect = ui.Select({items: wardNames, placeholder: 'Select ward'});
+controlPanel.add(ui.Label('Ward'));
+controlPanel.add(wardSelect);
+
+
+
+// Year selector
+var yearSelect = ui.Select({items: UI_YEARS, placeholder: 'Select year'});
+controlPanel.add(ui.Label('Year'));
+controlPanel.add(yearSelect);
+
+// Quarter selector (will update items if year==2025)
+var quarterSelect = ui.Select({items: QUARTERS_ALL, placeholder: 'Select quarter'});
+controlPanel.add(ui.Label('Quarter'));
+controlPanel.add(quarterSelect);
+
+// Chart placeholder
+var chartPanel = ui.Panel();
+controlPanel.add(ui.Label('Herbaceous LAI (ward mean) for selected quarter'));
+controlPanel.add(chartPanel);
+
+// Info box
+var statPanel = ui.Panel();
+infoPanel.add(ui.Label('Selected Quarter Stats (Ward Mean)', {fontWeight: 'bold'}));
+infoPanel.add(statPanel);
+
+ui.root.add(controlPanel);
+ui.root.add(map);
+ui.root.add(infoPanel);
+
+// Global state
+var Pmean = ee.Image(P_MEAN_ASSET);
+var currentWardGeom = null;
+
+// Utilities
+function updateQuarterItems() {
+  var y = yearSelect.getValue();
+  if (y === 2025) {
+    quarterSelect.items().reset(['Q1','Q2']);
+    if (quarterSelect.getValue() === 'Q3' || quarterSelect.getValue() === 'Q4') {
+      quarterSelect.setValue(null);
+    }
+  } else {
+    quarterSelect.items().reset(QUARTERS_ALL);
+  }
+}
+
+function clearOutputs() {
+  chartPanel.clear();
+  statPanel.clear();
+  map.layers().reset();
+}
+
+// Event handlers
+wardSelect.onChange(function(name){
+  clearOutputs();
+  if (!name) return;
+
+  var feat = wards.filter(ee.Filter.eq('ward', name)).first();
+  currentWardGeom = ee.Feature(feat).geometry();
+  map.centerObject(currentWardGeom, 10);
+
+  // Draw the ward outline
+  map.addLayer(ee.Image().paint(currentWardGeom, 1, 2), {palette: ['#00BCD4']}, 'Ward boundary');
+
+  // if year/quarter already chosen, recompute
+  if (yearSelect.getValue() && quarterSelect.getValue()) {
+    computeAndDisplay();
+  }
+});
+
+// --- 1) Optional: keep a highlight layer for the clicked ward
+var selectedWardLayer; 
+function highlightWard(feat) {
+  if (selectedWardLayer) map.layers().remove(selectedWardLayer);
+  selectedWardLayer = ui.Map.Layer(
+    ee.FeatureCollection([(feat)]).style({color: 'cyan', width: 3, fillColor: '00000000'}),
+    {}, 'Selected ward', true, 0.9
+  );
+  map.layers().add(selectedWardLayer);
+}
+
+// --- 2) Map click → find ward → select it in the dropdown (fires your onChange)
+map.onClick(function(coords) {
+  var pt = ee.Geometry.Point([coords.lon, coords.lat]);
+
+  var hit = wards.filterBounds(pt).first(); // for a point, intersects/contains are equivalent
+  hit.evaluate(function(f) {
+    if (!f) {
+      print('No ward at clicked location.');
+      return;
+    }
+    var name = f.properties.ward; // <-- adjust if your name field differs
+
+    // a) visually highlight it (optional)
+    highlightWard(ee.Feature(f));
+    map.centerObject(ee.Feature(f), 10);
+
+    // b) set dropdown to this ward and trigger your onChange pipeline
+    //    (the 'true' makes it call your existing onChange handler)
+    wardSelect.setValue(name, true);
+  });
+});
+
+map.style().set('cursor', 'crosshair');
+yearSelect.onChange(function(y){
+  updateQuarterItems();
+  if (currentWardGeom && quarterSelect.getValue()) computeAndDisplay();
+});
+
+quarterSelect.onChange(function(q){
+  if (currentWardGeom && yearSelect.getValue()) computeAndDisplay();
+});
+
+function computeAndDisplay() {
+  clearOutputs();
+  map.addLayer(ee.Image().paint(currentWardGeom, 1, 2), {palette: ['#00BCD4']}, 'Ward boundary');
+
+  var y = yearSelect.getValue();
+  var q = quarterSelect.getValue();
+  if (!currentWardGeom || !y || !q) return;
+
+  // Build the 10-year FC for this quarter (2016–2025, skipping 2025 Q3/Q4)
+  var seriesFC = buildQuarterSeries(q, currentWardGeom, Pmean);
+  print(seriesFC)
+
+  // Extract lists for percentile calc
+  var yrsList     = seriesFC.aggregate_array('year');
+  var LAI_vals    = seriesFC.aggregate_array('LAI');
+  var TREE_vals   = seriesFC.aggregate_array('LAI_tree');
+  var GRASS_vals  = seriesFC.aggregate_array('LAI_grass');
+
+  // Current year’s means
+  var curFeat     = seriesFC.filter(ee.Filter.eq('year', ee.Number.parse(y))).first();
+  print(curFeat)
+  var curLAI      = ee.Number(curFeat.get('LAI'));
+  var curTREE     = ee.Number(curFeat.get('LAI_tree'));
+  var curGRASS    = ee.Number(curFeat.get('LAI_grass'));
+
+  // Percentile ranks vs 10-yr distribution for same quarter
+  var pLAI    = percentileRank(curLAI,   LAI_vals).round();
+  var pTREE   = percentileRank(curTREE,  TREE_vals).round();
+  var pGRASS  = percentileRank(curGRASS, GRASS_vals).round();
+
+  // Chart: Herbaceous LAI time series for quarter
+  var chart = ui.Chart.feature.byFeature(seriesFC, 'year', ['LAI_grass','LAI','LAI_tree'])
+               .setOptions({
+                 title: 'Herbaceous LAI (Ward Mean), ' + q + ' (2016–2025)',
+                 hAxis: {title: 'Year'},
+                 vAxis: {title: 'LAI (m²/m²)'},
+                 legend: {position: 'none'},
+                 lineWidth: 3,
+                 pointSize: 6
+               });
+  chartPanel.add(chart);
+
+  // Stats panel (numbers + percentiles)
+  var lines = ui.Panel([
+    ui.Label('Year: ' + y + '   Quarter: ' + q, {fontWeight: 'bold'}),
+    ui.Label('Aggregate LAI: ' + curLAI.format('%.3f').getInfo() + '   (' + pLAI.getInfo() + 'th percentile)'),
+    ui.Label('Woody LAI:     ' + curTREE.format('%.3f').getInfo() + '   (' + pTREE.getInfo() + 'th percentile)'),
+    ui.Label('Herbaceous LAI:' + curGRASS.format('%.3f').getInfo() + '   (' + pGRASS.getInfo() + 'th percentile)')
+  ]);
+  statPanel.add(lines);
+
+  // Map fill: herbaceous percentile classification (0=red <25; 1=yellow; 2=green >=75)
+  var code = ee.Image.constant(ee.Number(pGRASS)).gte(75).multiply(2)
+             .where(ee.Image.constant(ee.Number(pGRASS)).lte(25), 0)
+             .where(ee.Image.constant(ee.Number(pGRASS)).gt(25).and(ee.Number(pGRASS).lt(75)), 1);
+
+  var classImg = code.clip(currentWardGeom);
+  map.addLayer(classImg, {min:0, max:2, palette:['#e41a1c','#ffffbf','#4daf4a']}, 'Herbaceous Percentile (Ward Fill)');
+
+  // Optional: show the quarter composite bands as transparency overlays for context
+  var compImg = quarterlyCompositeFor(y, q, currentWardGeom, Pmean);
+  map.addLayer(compImg.select('LAI_tree'),  {min:0, max:2}, 'Tree LAI (mean, quarter)', false);
+  map.addLayer(compImg.select('LAI_grass'), {min:0, max:2}, 'Grass LAI (mean, quarter)', false);
+}
+
+/************* DEFAULT UI STATE *************/
+// Preselect helpful defaults
+wardSelect.setValue(wardNames[0], true); // triggers compute once user picks year+quarter
+yearSelect.setValue('2024');
+quarterSelect.setValue('Q2');
+
+
+

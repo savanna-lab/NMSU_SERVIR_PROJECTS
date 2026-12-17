@@ -1,0 +1,138 @@
+/**** Start of imports. If edited, may not auto-convert in the playground. ****/
+var ssa = 
+    /* color: #d63000 */
+    /* shown: false */
+    /* locked: true */
+    /* displayProperties: [
+      {
+        "type": "rectangle"
+      }
+    ] */
+    ee.Geometry.Polygon(
+        [[[-18.136210347776146, 22.273351941124396],
+          [-18.136210347776146, -35.742488406368764],
+          [52.52785215222385, -35.742488406368764],
+          [52.52785215222385, 22.273351941124396]]], null, false),
+    humid = ee.FeatureCollection("projects/nmsu-savannalab-main/assets/epochal_woodycover/humid_data"),
+    arid = ee.FeatureCollection("projects/nmsu-savannalab-main/assets/epochal_woodycover/arid_data"),
+    biomes = ee.Image("projects/nmsu-savannalab-main/assets/biomes"),
+    meanAP = ee.Image("projects/nmsu-savannalab-main/assets/MAP_GLOBAL_1991_2020");
+/***** End of imports. If edited, may not auto-convert in the playground. *****/
+/**** USER INPUTS *************************************************************/
+var start = '2025-01-01'
+var end = '2025-12-31'
+var year = ee.Filter.date(start,end)
+// AOI / export region (use your own geometry or predictors.geometry()):
+var aoi = ssa;  // geometry of the humid cover image
+// Prepare MODIS indices composite 
+
+// Aridity or precipitation layer for separating humid vs arid regions
+var aridityMap = ee.Image("projects/sat-io/open-datasets/global_ai/global_ai_yearly").divide(10000).rename('aridity').clip(aoi);
+// Define aridity threshold (example: aridity index or MAP value distinguishing arid/semi-arid from humid)
+var threshold = 0.5;  // (Modify based on actual data; e.g., aridity index = 0.5 or MAP in mm)
+var aridMask  = aridityMap.lt(threshold).rename('arid')   // regions that are arid or semi-arid
+var humidMask  = aridityMap.gte(threshold)
+
+// 1) Your training samples as a FeatureCollection with predictors + response
+
+var getIndices = require('users/savannalabnmsu/ANCHANG_SERVIR_AST4:EPOCHAL_WC/getModisIndices.js')
+var modisIndices = getIndices.derive_modis_indices(year, aoi, 14 ) 
+// Build or load your predictor stack (bands must match training names + scaling)
+var predProj = modisIndices.projection();               // use this as the canonical projection
+var scale    = predProj.nominalScale();
+var aiAligned = aridityMap.toFloat()
+  .resample('bilinear')  // avoid step artifacts
+  .reproject({crs: predProj, scale: scale});
+var predictors = modisIndices.addBands(aiAligned).toFloat()
+print(predictors)
+
+
+// (Optional) quick band check:
+var required = ee.List(predictors.bandNames());
+print('Predictor bands:', required);
+
+
+//  samples as a FeatureCollection with predictors + response
+
+var data = arid
+var data2 = humid
+//var data = data.merge(data2)
+
+//data = aiAligned.sampleRegions(data, null, 500, null, 1,false)
+print(data.size(), data.limit(100))
+
+
+// 2) Predictor column names (must all be numeric)
+var xvarlist = data.first().propertyNames()
+                  .remove('woody_cover')
+                  .remove('system:index')
+                  .remove('cover_class')
+                  .remove('random')
+                  .remove('arid')
+                  .remove('aridity');
+  print(xvarlist)  
+
+// 3) Response column name (numeric, e.g., percent woody canopy cover)
+var yvar = 'woody_cover';
+
+// 4) Cross-validation settings and model hyperparameters
+var gbtParams = {
+  numberOfTrees: 1000,   // try 400–1000
+  shrinkage: 0.03,      // learning rate; try 0.03–0.1
+  samplingRate: 0.8,    // row subsampling per tree
+  maxNodes: 6,
+  seed:42// seed 
+};
+
+var rfParams = {
+  numberOfTrees:500,
+  variablesPerSplit:10,
+  minLeafPopulation:5,
+  bagFraction:1.0,
+  maxNodes:100,
+  seed:42
+  }
+
+/*****************************************************************************/
+
+
+/**** HELPER: ensure only needed columns are present & numeric ***************/
+// classifier of random forest
+var classifier = //ee.Classifier.smileRandomForest(rfParams)
+                 ee.Classifier.smileGradientTreeBoost(gbtParams)
+                 .setOutputMode('REGRESSION')
+
+var trainedModel = classifier.train({
+        features: data,
+        inputProperties: xvarlist,
+        classProperty: yvar
+      });
+var trainedModel2 = classifier.train({
+        features: data2,
+        inputProperties: xvarlist,
+        classProperty: yvar
+      });      
+      
+var pred = predictors.classify(trainedModel)//.updateMask(aridMask)
+//var pred2 = predictors.classify(trainedModel2)//.updateMask(humidMask)  
+pred = pred//.where(humidMask,pred2)//.unitScale(10,90).clamp(0,1).multiply(100)
+        .rename('cover').set('system:time_start',ee.Date(start).millis()) 
+
+// Visualize (adjust min/max & palette to your scale)
+Map.centerObject(aoi, 4);
+Map.addLayer(pred, {min: 0, max: 80, palette: ['saddlebrown','orange','yellow','lightgreen','green']},
+             'Predicted woody cover');
+
+/**** EXPORT EXAMPLE **********************************************************/
+// To Cloud Storage (GeoTIFF)
+Export.image.toAsset({
+  image: pred,
+  description: 'woody_cover_prediction_'+start,
+  //bucket: 'YOUR_BUCKET',
+  assetId: 'epochal_woodycover/modiscover_pt2/woody_cover_'+start,
+  region: aoi,
+  scale: 500,              // match training/inference scale
+  maxPixels: 1e13,
+  //fileFormat: 'GeoTIFF',
+ //formatOptions: {cloudOptimized: true}
+});

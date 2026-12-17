@@ -1,0 +1,230 @@
+/************* USER SETTINGS *************/
+var AOI =
+    /* color: #d63000 */
+    /* displayProperties: [
+      {
+        "type": "rectangle"
+      }
+    ] */
+    ee.Geometry.Polygon(
+        [[[30, 15],
+          [30, -5],
+          [50, -5],
+          [50, 15]]], null, false);
+
+var wards = ee.FeatureCollection('projects/nmsu-savannalab-main/assets/shapefiles/kenya_wards')
+
+var YEARS = ee.List.sequence(2015, 2024); // pick any span
+
+// LAI sources
+var BU_LAI = ee.ImageCollection('projects/sat-io/open-datasets/BU_LAI_FPAR/wgs_500m_8d'); // 2000-2022, WGS84 500m 8-day
+var VIIRS_LAI = ee.ImageCollection('NASA/VIIRS/002/VNP15A2H'); // 2012–present, 8-day, LAI scale 0.1
+
+// If BU band is 'LAI' or 'Lai'—we’ll auto-detect. If different, change BU_LAI_PRIMARY_BAND.
+var BU_LAI_PRIMARY_BAND = 'LAI';
+
+// Your 30-yr mean annual precipitation asset (mm)
+var P_MEAN_ASSET = 'projects/nmsu-savannalab-main/assets/MAP_GLOBAL_1991_2020';
+
+// Woody cover template (percent 0–100). Replace path; ${YYYY} will be substituted per year.
+var WOODY_COVER_COLL = ee.ImageCollection('projects/nmsu-savannalab-main/assets/epochal_woodycover/modiscover_pt2');
+
+// Export controls
+var EXPORT_TO = 'ASSET'; // 'DRIVE' or 'ASSET'
+var DRIVE_FOLDER = 'LAI_Quarterlies';
+var ASSET_OUT_PREFIX = 'projects/nmsu-savannalab-main/assets/LAI/LAI_quarterlies/';
+var EXPORT_SCALE = 500; // meters
+var EXPORT_CRS = null;  // optional, e.g., 'EPSG:4326'. If null, uses source projection.
+var MAX_PIXELS = 1e13;
+
+/************* HELPERS *************/
+// Build woody cover image for a year from template
+function getWoodyCover(year) {
+  return ee.Image(WOODY_COVER_COLL.filter(ee.Filter.calendarRange(year,year,'year')).first().unmask(0));
+}
+
+// Pick LAI band and name it 'LAI' (BU can be 'LAI' or 'Lai')
+function pickBUlai(img) {
+  var bands = img.bandNames();
+  var hasLAI = bands.contains(BU_LAI_PRIMARY_BAND);
+  return  img.select('LAI').rename('LAI');
+}
+
+// VIIRS: QC mask + rescale LAI*0.1 (per EE catalog)
+// Mask: FparExtra_QC bits 0–1 (0=confident clear, 1=probably clear)
+function viirsMaskAndScale(img) {
+  var lai = img.select('Lai').rename('LAI'); // no scaling for VIIRS
+  var extra = img.select('FparExtra_QC');
+  var cloudsOk = extra.bitwiseAnd(3).lte(2);          // 0 clear, 1 probably clear, 2 probably cloudy
+  var noSnow   = extra.rightShift(6).bitwiseAnd(1).eq(0); // bit 6 == 0
+  return lai.updateMask(cloudsOk.and(noSnow));
+}
+
+// Get per-year LAI collection from BU (<=2022) or VIIRS (>=2023), clipped to AOI
+function laiCollectionForYear(year) {
+  year = ee.Number(year);
+  var start = ee.Date.fromYMD(year, 1, 1);
+  var end = ee.Date.fromYMD(year, 12, 31);
+
+  var ic = ee.ImageCollection(ee.Algorithms.If(
+    year.lte(2022),
+    BU_LAI.map(pickBUlai),
+    VIIRS_LAI.map(viirsMaskAndScale)
+  )).filterDate(start, end)
+    .filterBounds(AOI)
+    .map(function(im){ return im.clip(AOI); });
+
+  return ic;
+}
+
+// Partition parameters per your scripts:
+// canopyLAI = clamp(1,6.4, 0.0031*P + 0.2286), but 0 if P <= 101 mm
+// LAIwmax = canopyLAI * woody_cover_fraction
+// TreeChange = LAIwmax * (8/14)
+function partitionParams(woodPct, precipMean) {
+  var wc = woodPct.divide(100);
+  var base = precipMean.multiply(0.0031).add(0.2286);
+  var canopy = base.max(1).min(6.4);
+  canopy = canopy.where(precipMean.lte(101), 0);
+  var laiwmax = canopy.multiply(wc).rename('LAIwmax');
+  var tchange = laiwmax.multiply(8.0/14.0).rename('TreeChange');
+  return laiwmax.addBands(tchange);
+}
+
+// Stateful partition of LAI IC into woody/herbaceous per timestep.
+function partitionIC(laiIC, laiwmax, tchange) {
+  // make sure aux have safe fills so their masks don't propagate
+  laiwmax = laiwmax.unmask(0).toFloat();
+  tchange = tchange.unmask(0).toFloat();
+
+  laiIC = laiIC.sort('system:time_start')
+               .map(function(im){ return im.select('LAI').toFloat(); });
+
+  var list = laiIC.toList(laiIC.size());
+  var n = list.size();
+
+  var init = ee.Dictionary({
+    out: ee.List([]),
+    prevTree: ee.Image.constant(0).toFloat()  // previous TREE LAI, not previous aggregate LAI
+  });
+
+  var result = ee.List.sequence(0, n.subtract(1)).iterate(function(i, state){
+    i = ee.Number(i);
+    state = ee.Dictionary(state);
+
+    var prevTree = ee.Image(state.get('prevTree')).toFloat();
+    var lai      = ee.Image(list.get(i)).toFloat();
+
+    // Growth-limited tree when LAI <= cap
+    var cap = laiwmax;                      // LAIwmax (0..6.4 * woody frac)
+    var grow = prevTree.add(tchange);       // previous tree + allowed change
+    var tree_le = ee.Image(ee.Algorithms.If(i.eq(0), lai, grow.min(lai)));
+
+    // If LAI > cap, cap the tree at LAIwmax; else use the growth-limited value
+    var tree = tree_le.where(lai.gt(cap), cap)
+                      .rename('LAI_tree')
+                      .updateMask(lai.mask());         // keep LAI's mask
+
+    var grass = lai.subtract(tree).max(0)
+                   .rename('LAI_grass')
+                   .updateMask(lai.mask());
+
+    var outImg = lai.rename('LAI')
+                    .addBands([tree, grass])
+                    .copyProperties(lai, ['system:time_start']);
+
+    return ee.Dictionary({
+      out: ee.List(state.get('out')).add(outImg),
+      prevTree: tree                       // carry forward TREE, not LAI
+    });
+  }, init);
+
+  return ee.ImageCollection(ee.List(ee.Dictionary(result).get('out')));
+}
+
+// Quarterly reducer (mean)
+function quarterlyComposites(partIC, year) {
+  year = ee.Number(year);
+  function comp(qStartMonth) {
+    var start = ee.Date.fromYMD(year, qStartMonth, 1);
+    var end = start.advance(3, 'month');
+    var quarterIC = partIC.filterDate(start, end);
+    // mean of LAI, LAI_tree, LAI_grass
+    var m = quarterIC.mean().rename(['LAI', 'LAI_tree', 'LAI_grass']);
+    var q = ee.Number(qStartMonth).divide(3).add(1).int(); // 1..4
+    return m.set({'year': year, 'quarter': q, 'system:time_start': start.millis()});
+  }
+  return ee.ImageCollection([comp(1), comp(4), comp(7), comp(10)]);
+}
+
+// Export one composite image
+function exportComposite(img, year, quarter /*, proj */) {
+  var desc = 'LAI_Partition_Q' + quarter + '_' + year;
+  var params = {
+    image: img,
+    description: desc,
+    region: AOI,
+    scale: EXPORT_SCALE,
+    maxPixels: MAX_PIXELS
+  };
+
+  // Optional CRS: if you want to force one, set EXPORT_CRS = 'EPSG:xxxx' up top.
+  if (EXPORT_CRS) {
+    params.crs = EXPORT_CRS;
+  }
+  // Otherwise, omit params.crs entirely and EE will use the image's native proj.
+
+  if (EXPORT_TO === 'ASSET') {
+    params.assetId = ASSET_OUT_PREFIX + desc;
+    Export.image.toAsset(params);
+  } else {
+    params.folder = DRIVE_FOLDER;
+    params.fileNamePrefix = desc;
+    Export.image.toDrive(params);
+  }
+}
+
+/************* MAIN *************/
+var Pmean = ee.Image(P_MEAN_ASSET).clip(AOI);
+
+
+// Loop over years
+YEARS.getInfo().forEach(function(y){
+  var year = ee.Number(y);
+  var laiIC = laiCollectionForYear(year);
+  print(laiIC)
+
+  // Align auxiliaries to LAI projection
+  var proj = laiIC.first().projection();
+  var wood = getWoodyCover(year)//.resample('bilinear').reproject({crs: proj});
+  var pimg = Pmean//.resample('bilinear').reproject({crs: proj});
+
+  var params = partitionParams(wood, pimg.unmask(Pmean));
+  var laiwmax = params.select('LAIwmax');
+  var tchange = params.select('TreeChange');
+
+  var parts = partitionIC(laiIC, laiwmax, tchange);
+  Map.addLayer(parts)
+
+  var Q = quarterlyComposites(parts, year);
+ 
+  var qList = Q.toList(Q.size());
+
+  // Export Q1..Q4
+  [1,2,3,4].forEach(function(qi){
+    var img = ee.Image(qList.get(qi-1));
+    exportComposite(img, year.getInfo(), qi, proj);
+  });
+
+  // (Optional) quick map for the first year's Q1
+  if (year.eq(YEARS.get(0))) {
+    Map.centerObject(AOI, 4);
+    //Map.addLayer(AOI, {color: 'red'}, 'AOI', true, 0.5);
+    Map.addLayer(ee.Image(qList.get(1)).select('LAI_tree'),
+                 {min:0, max:2, palette:['f7fcf5','bae4b3','238b45']},
+                 'Q1 Tree LAI');
+    Map.addLayer(ee.Image(qList.get(1)).select('LAI_grass'),
+                 {min:0, max:2, palette:['fff5f0','fcbba1','cb181d']},
+                 'Q1 Grass LAI');
+  }
+});
