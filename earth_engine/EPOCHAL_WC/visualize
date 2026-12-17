@@ -1,0 +1,141 @@
+/**** Start of imports. If edited, may not auto-convert in the playground. ****/
+var covercoll = ee.ImageCollection("projects/nmsu-savannalab-main/assets/epochal_woodycover/modiscover_pt2");
+/***** End of imports. If edited, may not auto-convert in the playground. *****/
+// ======================= CONFIG =======================
+var COLLECTION_ID = 'projects/nmsu-savannalab-main/assets/epochal_woodycover/modiscover_pt2'; //
+var BAND          = 'cover'; // percent (0–100).
+var SCALE_M       = 500;
+
+// Palette (low -> high): light to dark green; good for % woody cover.
+var PALETTE = [
+  'f7fcf5','e5f5e0','c7e9c0','a1d99b','74c476','41ab5d','238b45','006d2c','00441b'
+];
+
+// Visualization
+var VIS = {min: 0, max: 100, palette: PALETTE};
+
+// Optional: crosshair cursor helps with clicking.
+Map.style().set('cursor', 'crosshair');
+
+// =================== GEOMETRY (AFRICA) =================
+var africa = ee.FeatureCollection('USDOS/LSIB_SIMPLE/2017')
+  .filter(ee.Filter.eq('wld_rgn', 'Africa'))
+  .geometry();
+
+// =================== LOAD COLLECTION ===================
+var icRaw = ee.ImageCollection(COLLECTION_ID).select(BAND);
+
+// Ensure each image has a 'year' property from system:time_start
+var ic = icRaw.map(function(img){
+  var year = ee.Date(img.get('system:time_start')).get('year');
+  return img
+    .set('year', year)
+    //.clip(africa);
+});
+
+// Gather distinct sorted years (client-side list for UI)
+var years = ee.List(ic.aggregate_array('year')).distinct().sort();
+var yearsStr = years.map(function(y){ return ee.Number(y).format('%.0f'); });
+print(yearsStr)
+
+// =================== UI PANELS =========================
+var controlPanel = ui.Panel({style: {width: '360px'}});
+var title = ui.Label('Africa Woody Cover (500 m)',
+  {fontWeight: 'bold', fontSize: '16px', margin: '0 0 6px 0'});
+controlPanel.add(title);
+
+// Year selector
+var yearSelect = ui.Select({placeholder: 'Loading years…'});
+controlPanel.add(ui.Label('Year'));
+controlPanel.add(yearSelect);
+
+// Chart panel
+var chartPanel = ui.Panel({style: {width: '360px'}});
+chartPanel.add(ui.Label('Time series at clicked point',
+  {fontWeight: 'bold', margin: '8px 0 6px 0'}));
+chartPanel.add(ui.Label('Click anywhere on the map to update the chart.',
+  {fontSize: '11px', color: 'gray'}));
+
+// Legend (compact bins for readability)
+var legend = ui.Panel({style: {position: 'bottom-left', padding: '8px'}});
+legend.add(ui.Label('Woody cover (%)', {fontWeight: 'bold'}));
+var binEdges = [0, 10, 25, 50, 75, 100];
+var binColors = [PALETTE[0], PALETTE[2], PALETTE[4], PALETTE[6], PALETTE[8]];
+for (var i = 0; i < binColors.length; i++) {
+  var row = ui.Panel({layout: ui.Panel.Layout.flow('horizontal')});
+  var box = ui.Label('', {backgroundColor: '#' + binColors[i], padding: '8px', margin: '0'});
+  var label = ui.Label(
+    (binEdges[i]) + (i < binColors.length - 1 ? '–' + (binEdges[i+1]) : '+'),
+    {margin: '0 0 0 6px'}
+  );
+  row.add(box);
+  row.add(label);
+  legend.add(row);
+}
+
+// Add panels to the map
+ui.root.insert(0, controlPanel);
+ui.root.insert(1, chartPanel);
+Map.widgets().set(0,legend);
+
+// Center on Africa
+Map.centerObject(africa, 3);
+
+// =================== HELPERS ===========================
+function updateMapForYear(year) {
+  Map.layers().reset();
+  var img = ic.filter(ee.Filter.eq('year', ee.Number.parse(year))).mosaic();
+  Map.addLayer(img, VIS, 'Woody cover ' + year);
+ // Map.widgets().set(0,legend); // keep legend visible after reset
+}
+
+function plotTimeSeries(point) {
+  var chart = ui.Chart.image.series({
+      imageCollection: ic,
+      region: point,
+      reducer: ee.Reducer.mean(),
+      scale: SCALE_M,
+      xProperty: 'system:time_start'
+    })
+    .setChartType('LineChart')
+    .setOptions({
+      title: 'Woody cover (%)',
+      hAxis: {title: 'Year'},
+      vAxis: {title: 'Percent', viewWindow: {min: 0, max: 100}},
+      lineWidth: 2,
+      pointSize: 3,
+      legend: {position: 'none'}
+    });
+
+  // Clear and add the new chart
+  chartPanel.widgets().set(2, chart);
+}
+
+// =================== WIRE UP UI ========================
+yearsStr.evaluate(function(list){
+  if (!list || list.length === 0) {
+    yearSelect.items([]);
+    yearSelect.setPlaceholder('No years found');
+    return;
+  }
+  yearSelect.items().reset(list);
+  var latest = list[list.length - 1];
+  yearSelect.setValue(latest, false);
+  updateMapForYear(latest);
+});
+
+// Update map when year changes
+yearSelect.onChange(function(y){
+  updateMapForYear(y);
+});
+
+
+// Click to chart
+var clickMarker;
+Map.onClick(function(coords) {
+  var pt = ee.Geometry.Point([coords.lon, coords.lat]);
+  if (clickMarker) Map.layers().remove(clickMarker);
+  clickMarker = ui.Map.Layer(pt.buffer(SCALE_M).bounds(), {color: '000000'}, 'Selected point', true, 0.7);
+  Map.layers().add(clickMarker);
+  plotTimeSeries(pt);
+});

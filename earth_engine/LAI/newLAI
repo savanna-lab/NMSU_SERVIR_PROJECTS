@@ -1,0 +1,55 @@
+/**** Start of imports. If edited, may not auto-convert in the playground. ****/
+var forest = 
+    /* color: #98ff00 */
+    /* displayProperties: [
+      {
+        "type": "rectangle"
+      }
+    ] */
+    ee.FeatureCollection(
+        [ee.Feature(
+            ee.Geometry.Polygon(
+                [[[37.94757647800077, 2.295673007577009],
+                  [37.94757647800077, 2.2668567525767647],
+                  [37.9822520761453, 2.2668567525767647],
+                  [37.9822520761453, 2.295673007577009]]], null, false),
+            {
+              "loc": "marsabit forest",
+              "system:index": "0"
+            })]),
+    rangeland = 
+    /* color: #0b4a8b */
+    /* displayProperties: [
+      {
+        "type": "rectangle"
+      }
+    ] */
+    ee.FeatureCollection(
+        [ee.Feature(
+            ee.Geometry.Polygon(
+                [[[36.323046177229585, 2.3067662595482434],
+                  [36.323046177229585, 2.22237482927765],
+                  [36.377977817854585, 2.22237482927765],
+                  [36.377977817854585, 2.3067662595482434]]], null, false),
+            {
+              "loc": "turkana",
+              "system:index": "0"
+            })]);
+/***** End of imports. If edited, may not auto-convert in the playground. *****/
+/*compare raw modis lai and harmonized product (pu et al.)
+Pu, J., Yan, K., Roy, S., Zhu, Z., Rautiainen, M., Knyazikhin, Y., and Myneni, R. B.: Sensor-independent LAI/FPAR CDR:
+reconstructing a global sensor-independent climate data record of MODIS and VIIRS LAI/FPAR from 2000 to 2022, Earth Syst. Sci.
+Data, 16, 15–34, https://doi.org/10.5194/essd-16-15-2024, 2024
+*/
+
+var oldLAI500 = ee.ImageCollection("MODIS/061/MCD15A3H")
+var newLAI500 = ee.ImageCollection('projects/sat-io/open-datasets/BU_LAI_FPAR/wgs_500m_8d')
+
+
+var regions = forest.merge(rangeland)
+
+print(regions)
+var chart1 = ui.Chart.image.seriesByRegion( oldLAI500, regions, ee.Reducer.intervalMean(25,75),'Lai',500,'system:time_start','loc')
+var chart2 = ui.Chart.image.seriesByRegion(newLAI500, regions, ee.Reducer.intervalMean(25,75),'LAI',500,'system:time_start','loc')
+print(chart1,chart2)
+

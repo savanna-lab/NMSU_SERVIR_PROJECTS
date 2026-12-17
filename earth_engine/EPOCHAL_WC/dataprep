@@ -1,0 +1,156 @@
+/**** Start of imports. If edited, may not auto-convert in the playground. ****/
+var ssa = 
+    /* color: #d63000 */
+    /* shown: false */
+    /* locked: true */
+    /* displayProperties: [
+      {
+        "type": "rectangle"
+      }
+    ] */
+    ee.Geometry.Polygon(
+        [[[-18.136210347776146, 22.273351941124396],
+          [-18.136210347776146, -35.742488406368764],
+          [52.52785215222385, -35.742488406368764],
+          [52.52785215222385, 22.273351941124396]]], null, false),
+    image = ee.Image("projects/nmsu-savannalab-main/assets/biomes");
+/***** End of imports. If edited, may not auto-convert in the playground. *****/
+/*
+Extracting Data from High Quality  Reference Woody Cover Maps to  use for training annual MODIS COVER model
+*/
+
+// Reference woody cover datasets (band name "cover" for percent woody cover)
+//2019 Planet tree cove map (100m)
+var coverPlanet2019 = ee.Image("projects/nmsu-savannalab-main/assets/woodycover_ESA/ps_africa_treecover_2019_100m_v1").rename('cover');  
+//2020 Horn of africa woody cover maps (Kahiu et al. 2024) 80m
+var coverHorn2020   = ee.Image("projects/nmsu-savannalab-main/assets/cover_esa_40m").select(0).rename('cover');  
+//2022 Subsaharan woody cover map (Anchang et al, 2025) 40m
+var coverSubSah2022 = ee.ImageCollection("projects/nmsu-savannalab-main/assets/africa_cover_40m").mosaic().rename('cover');
+
+//get projection for 2019 
+var prj = coverPlanet2019.projection()
+var scale = prj.nominalScale()
+
+// Aridity or precipitation layer for separating humid vs arid regions
+var aridityMap = ee.Image("projects/sat-io/open-datasets/global_ai/global_ai_yearly").reproject({crs:prj,scale:scale}).resample('bilinear');
+
+
+// Define aridity threshold (example: aridity index or MAP value distinguishing arid/semi-arid from humid)
+var threshold = 5000;  // includes dry sub humid
+var aridMask  = aridityMap.lt(threshold);    // regions that are arid or semi-arid
+var humidMask = aridityMap.gte(threshold);   // regions that are humid (tropical/forested)
+
+
+// Mask the Planet 2019 cover to humid/forested areas only
+var coverHumid2019 = coverPlanet2019.updateMask(humidMask).resample('bilinear');
+
+
+// Mask the Horn of Africa 2020 cover to arid/semi-arid areas (within Horn region)
+var coverHornArid2020 = coverHorn2020
+                          .updateMask(aridMask)
+                          .reproject({crs:prj,scale:scale})
+                          .resample('bilinear')
+                
+
+// Mask the Sub-Saharan 2022 cover to arid/semi-arid areas outside the Horn
+var coverArid2022_outsideHorn = coverSubSah2022
+                                  .updateMask(aridMask.where(coverHornArid2020,0))
+                                  .reproject({crs:prj,scale:scale})
+                                 .resample('bilinear')
+
+// Define date filters for year 2019, 2020, 2022
+var year2019 = ee.Filter.date('2019-01-01', '2019-12-31');
+var year2020 = ee.Filter.date('2020-01-01', '2020-12-31');
+var year2022 = ee.Filter.date('2022-01-01', '2022-12-31');
+
+//module to get MODIS indices = args(datefilter,region, composite window/DOY step)
+var getIndices = require('users/savannalabnmsu/ANCHANG_SERVIR_AST4:EPOCHAL_WC/getModisIndices.js')
+
+
+// Prepare MODIS indices composite for 2019 (for humid regions, using planet cover extent as AOI)
+var regionHumid = ssa;  // geometry of the humid cover image/ all of subsaharan africa
+var modisIndices2019 = getIndices.derive_modis_indices(year2019, regionHumid, 14 ) .updateMask(humidMask);
+
+//Prepare MODIS indices composite for 2020 (for arid regions in HornofA, using HoA extent as AOI)
+var regionHorn = coverHornArid2020.geometry();
+var modisIndices2020 = getIndices.derive_modis_indices(year2020,regionHorn,14).updateMask(aridMask);
+
+// Prepare MODIS indices composite for 2022 (for arid regions outisde HoA, using sub-saharan cover extent as AOI)
+var regionArid = ssa;
+var modisIndices2022 = getIndices.derive_modis_indices(year2022,regionArid,14).updateMask(aridMask);
+
+
+
+
+// Add cover band to the MODIS composites for sampling
+var imageHumid2019 = modisIndices2019.addBands(coverHumid2019.rename('woody_cover'));  
+// (rename 'cover' to 'woody_cover' for clarity in output)
+
+var imageHornArid2020 = modisIndices2020.addBands(coverHornArid2020.rename('woody_cover'));
+
+var imageArid2022_outsideHorn = modisIndices2022.addBands(coverArid2022_outsideHorn.rename('woody_cover'));
+
+
+// Helper: create a binned cover class band (0-4 for cover 0-100 in 5 bins)
+function createCoverClass(image) {
+  var coverPercent = image.select('woody_cover').clamp(0,100)//clamp an -ve value artefacts ;
+  // Bin into 5 classes (0: 0-19%, 1: 20-39%, ..., 4: 80-99%)
+  var coverClass = coverPercent.divide(20).floor().toInt().rename('cover_class');
+  return image.addBands(coverClass);
+}
+
+// Add cover_class band to each image for stratification
+imageHumid2019       = createCoverClass(imageHumid2019);
+imageHornArid2020    = createCoverClass(imageHornArid2020);
+imageArid2022_outsideHorn = createCoverClass(imageArid2022_outsideHorn);
+
+print(imageHumid2019, imageHornArid2020, imageArid2022_outsideHorn)
+
+Map.addLayer(imageHumid2019,{bands:['cover_class'],min:0, max:4, palette:['red','orange','yellow','green','blue']},'humid cover class')
+Map.addLayer(imageHumid2019,{bands:['ndvi_dryMean'], min:0.1,max:0.5,palette:['red','white','green']},'humid_ndvi')
+
+// Now perform stratified sampling on each
+var sampleHumid = imageHumid2019.addBands(aridMask.rename('arid')).stratifiedSample({
+  numPoints: 1000,              // default number of points per class (adjust as needed)
+  classBand:'cover_class',                        // stratify by the binned cover class
+  region: regionHumid,   // region to sample (humid areas)
+  scale: 500,                   // scale in meters (Planet data ~100m)
+  seed: 42,                     // random seed for reproducibility (any number)
+  dropNulls: true,              // skip pixels where any band is masked (ensures valid data)
+  geometries: true,              // include geometries so we can export lat/long of points
+  tileScale: 1
+  
+});
+
+var sampleHorn = imageHornArid2020.addBands(aridMask.rename('arid')).stratifiedSample({
+  numPoints: 500,
+  classBand:'cover_class',
+  region: regionHorn,  // Horn of Africa area
+  scale: 500,              // scale ~40m for Horn dataset resolution
+  seed: 42,
+  dropNulls: true,
+  geometries: true,
+  tileScale: 2
+});
+
+var sampleArid = imageArid2022_outsideHorn.addBands(aridMask.rename('arid')).stratifiedSample({
+  numPoints: 500,
+  classBand:'cover_class',
+  region: regionArid,  // other arid areas
+  scale: 500,             // assume continental product is 100m, adjust if different
+  seed: 42,
+  dropNulls: true,
+  geometries: true,
+  tileScale: 2
+});
+
+// Merge all samples into one FeatureCollection
+var trainingSamples = sampleHumid
+                       .merge(sampleHorn)
+                       .merge(sampleArid);
+
+// Print or inspect the combined sample collection (optional)
+print('Total training samples:', trainingSamples.size());
+print(trainingSamples.first());
+
+Export.table.toAsset(trainingSamples,'export_samples','epochal_woodycover/samples_statified')

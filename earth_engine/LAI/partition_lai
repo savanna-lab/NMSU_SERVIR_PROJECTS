@@ -1,0 +1,198 @@
+//--------------------------------------------------------------------------
+// 1. PARAMETERS
+//--------------------------------------------------------------------------
+// Define your region of interest, e.g., a bounding box for a savanna region.
+var roi = ee.Geometry.Rectangle([30.0, -15.0, 50.0, 20.0]); // Example: Southern Africa
+var startYear = 2015;
+var endYear = 2024;
+var viirsStartYear = 2023; // Year to switch from MODIS-like product to VIIRS
+
+Map.centerObject(roi, 7);
+
+//--------------------------------------------------------------------------
+// 2. INPUT DATA
+//--------------------------------------------------------------------------
+// --- LAI Data ---
+// Harmonized MODIS-like LAI product (2001-2022)
+var modisLai = ee.ImageCollection('projects/sat-io/open-datasets/BU_LAI_FPAR/wgs_500m_8d')
+    .select('LAI');
+
+// VIIRS LAI product (VNP15A2H Version 1)
+var viirsLai = ee.ImageCollection('NOAA/VIIRS/001/VNP15A2H')
+    .select('Lai')
+    .map(function(img) {
+      // Scale and rename band
+      return img.multiply(0.001).rename('LAI').copyProperties(img, img.propertyNames());
+    });
+
+// --- Ancillary Data ---
+
+var meanAnnualPrecip = ee.Image('projects/nmsu-savannalab-main/assets/MAP_GLOBAL_1991_2020')
+
+// Woody Cover (User-provided asset)
+// ASSUMPTION: You have an Image Collection with one image per year,
+// where each image contains a 'cover' band (0-100).
+// The system:time_start should be set to Jan 1st of each year.
+// Replace 'users/your_user/annual_woody_cover' with your actual asset path.
+var woodyCoverCollection = ee.ImageCollection('projects/nmsu-savannalab-main/assets/epochal_woodycover/modiscover_pt2')
+    .map(function(img) { return img.divide(100.0); }); // Convert cover from 0-100 to 0-1 fraction
+
+//--------------------------------------------------------------------------
+// 3. HELPER FUNCTIONS
+//--------------------------------------------------------------------------
+
+var addTimeBands = function(image) {
+  // Adds time bands for harmonic regression.
+  var date = image.date();
+  var yearsSinceEpoch = date.difference(ee.Date('1970-01-01'), 'year');
+  var timeRadians = yearsSinceEpoch.multiply(2 * Math.PI);
+  return image.addBands(
+    image.select('LAI').multiply(0).add(yearsSinceEpoch).rename('t')
+  ).addBands(
+    ee.Image(timeRadians).cos().rename('cos')
+  ).addBands(
+    ee.Image(timeRadians).sin().rename('sin')
+  );
+};
+
+var smoothLaiHarmonic = function(laiCollection) {
+  // Applies harmonic regression to smooth the LAI time series.
+  var laiWithTime = laiCollection.map(addTimeBands);
+
+  // The dependent variable is LAI, independents are the time bands.
+  var independents = ee.List(['constant', 't', 'cos', 'sin']);
+  var dependent = ee.String('LAI');
+
+  // Calculate harmonic regression coefficients.
+  var harmonicTrend = laiWithTime.select(independents.add(dependent))
+    .reduce(ee.Reducer.linearRegression(independents.length(), 1));
+
+  // Function to apply the model and predict smoothed LAI.
+  var applyModel = function(image) {
+    var smoothedLai = image.select(independents)
+      .multiply(harmonicTrend.select('coefficients'))
+      .reduce('sum')
+      .rename('LAI_smoothed');
+    return image.addBands(smoothedLai);
+  };
+  return laiWithTime.map(applyModel);
+};
+
+var partitionLai = function(image, laiwMax, treeChange) {
+  // Partitions smoothed LAI into woody and herbaceous components.
+  var smoothedLai = image.select('LAI_smoothed');
+  
+  // Pre-calculate woody and herbaceous LAI based on the rules.
+  // Condition: smoothedLai > laiwMax
+  var woodyLaiGrass = laiwMax;
+  var herbLaiGrass = smoothedLai.subtract(laiwMax);
+  
+  // Condition: smoothedLai <= laiwMax
+  var woodyLaiNoGrass = smoothedLai;
+  var herbLaiNoGrass = ee.Image(0).rename('LAI_herbaceous');
+
+  // Use where() to apply the conditions.
+  var woodyLai = woodyLaiNoGrass.where(smoothedLai.gt(laiwMax), woodyLaiGrass);
+  var herbLai = herbLaiNoGrass.where(smoothedLai.gt(laiwMax), herbLaiGrass);
+  
+  // Ensure LAI values are not negative.
+  woodyLai = woodyLai.max(0).rename('LAI_woody');
+  herbLai = herbLai.max(0).rename('LAI_herbaceous');
+  
+  return image.addBands([woodyLai, herbLai]);
+};
+
+
+//--------------------------------------------------------------------------
+// 4. MAIN PROCESSING WORKFLOW
+//--------------------------------------------------------------------------
+
+// Create a list of years to map over
+var yearList = ee.List.sequence(startYear, endYear);
+
+yearList.evaluate(function(years) {
+  years.forEach(function(year) {
+    print("Setting up processing for year: " + year);
+    
+    var startDate = ee.Date.fromYMD(year, 1, 1);
+    var endDate = ee.Date.fromYMD(year, 12, 31);
+
+    // --- A. Select appropriate LAI data for the year ---
+    var laiThisYear = modisLai.filterDate(startDate, endDate);
+    if (year >= viirsStartYear) {
+        laiThisYear = viirsLai.filterDate(startDate, endDate);
+    }
+
+    // --- B. Smooth the LAI time series for the year ---
+    // Add a constant band for the regression intercept.
+    laiThisYear = laiThisYear.map(function(img) { return img.addBands(ee.Image(1).rename('constant')); });
+    var smoothedCollection = smoothLaiHarmonic(laiThisYear);
+    print(smoothedCollection)
+
+    // --- C. Calculate in-canopy parameters for the year ---
+    var woodyCover = woodyCoverCollection.filterDate(startDate, endDate).first();
+    
+    // Equation for canopy LAI from precipitation
+    var canopyLai = meanAnnualPrecip.multiply(0.0031).add(0.2286);
+    canopyLai = canopyLai.min(ee.Image(6.4)).max(ee.Image(1));
+    canopyLai = canopyLai.where(meanAnnualPrecip.lte(101), 0);
+    
+    // Maximum woody LAI
+    var laiwMax = canopyLai.multiply(woodyCover).rename('LAIw_max');
+    
+    // Tree change parameter
+    var greenUp = 8.0 / 14.0;
+    var treeChange = laiwMax.multiply(greenUp).rename('TreeChange');
+
+    // --- D. Partition the smoothed LAI ---
+    var partitionedCollection = smoothedCollection.map(function(image) {
+      return partitionLai(image, laiwMax, treeChange);
+    });
+
+    // --- E. Export Results ---
+    var exportCollection = partitionedCollection.select(['LAI_smoothed', 'LAI_woody', 'LAI_herbaceous']);
+    var size = exportCollection.size();
+    var imageList = exportCollection.toList(size);
+   
+    
+    imageList.evaluate(function(images) {
+      for (var i = 0; i < images.length; i++) {
+        var image = ee.Image(images[i]);
+        var imageId = image.id();
+        
+        // Scale data for export (e.g., multiply by 100 and cast to Int16)
+        var exportImage = image.multiply(100).round().toShort();
+
+        Export.image.toDrive({
+            image: exportImage,
+            description: 'Partitioned_LAI_' + imageId,
+            folder: 'GEE_Partitioned_LAI',
+            fileNamePrefix: imageId,
+            region: roi,
+            scale: 500, // Native resolution of the data
+            crs: 'EPSG:4326', // WGS84
+            maxPixels: 1e10
+        });
+      }
+      print("Finished setting up exports for " + year + ". Check the Tasks tab.");
+    });
+  });
+});
+
+// --- Optional: Display a layer for verification ---
+var visParamsWoody = {min: 0, max: 4, palette: ['#f0e68c', '#a52a2a', '#3e1307']};
+var visParamsHerb = {min: 0, max: 3, palette: ['#c4f0c4', '#3e8f3e', '#0b2d0b']};
+
+var testYear = 2023;
+var testDate = ee.Date.fromYMD(testYear, 7, 1); // Mid-year example
+// Note: This display code is illustrative and won't run automatically inside the loop.
+// You would run it separately after defining the functions.
+var woodyCoverTest = woodyCoverCollection.filterDate(ee.Date.fromYMD(testYear, 1, 1)).first();
+var canopyLaiTest = meanAnnualPrecip.multiply(0.0031).add(0.2286).min(ee.Image(6.4)).max(ee.Image(1)).where(meanAnnualPrecip.lte(101), 0);
+var laiwMaxTest = canopyLaiTest.multiply(woodyCoverTest);
+var treeChangeTest = laiwMaxTest.multiply(8.0/14.0);
+var testImage = ee.Image(viirsLai.filterDate(testDate, testDate.advance(8, 'day')).first()).addBands(ee.Image(1).rename('constant'));
+var testPartitioned = partitionLai(testImage.addBands(testImage.select('LAI').rename('LAI_smoothed')), laiwMaxTest, treeChangeTest);
+
+Map.addLayer(testPartitioned.select('LAI_woody'), visParamsWoody, 'Example Woody LAI');
+Map.addLayer(testPartitioned.select('LAI_herbaceous'), visParamsHerb, 'Example Herbaceous LAI');

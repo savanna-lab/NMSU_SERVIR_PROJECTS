@@ -1,0 +1,462 @@
+/**** Start of imports. If edited, may not auto-convert in the playground. ****/
+var countries = ee.FeatureCollection("USDOS/LSIB/2017"),
+    npt = /* color: #d63000 */ee.Geometry.Point([38.060580575206686, -0.13085317797425344]),
+    vhr_images = ee.ImageCollection("projects/ee-slnmsu-woodycover1/assets/toCluster"),
+    classified_images = ee.ImageCollection("projects/ee-slnmsu-woodycover1/assets/preclass_stretched"),
+    segmented_images = ee.ImageCollection("projects/nmsu-savannalab-main/assets/presegmented_esa_sample"),
+    segmented_areas = ee.FeatureCollection("projects/nmsu-savannalab-main/assets/collectPlotData/class_areas_seg_esa_sample"),
+    classified_areas = ee.FeatureCollection("projects/nmsu-savannalab-main/assets/collectPlotData/class_areas_class_esa");
+/***** End of imports. If edited, may not auto-convert in the playground. *****/
+/************************IMPORTS**************************/
+
+
+/****************************************MAIN APPLICATION*****************************************************/
+
+var coll1 = vhr_images;
+var coll2 = segmented_images
+var coll3 = classified_images
+
+
+var areas = ee.FeatureCollection(
+  [segmented_areas.set('method','object classification'),
+  classified_areas.set('method','pixel classification')]
+  )
+  
+print(areas)
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//create a random point as  initial seed for data table
+var base =   ee.FeatureCollection(
+        [ee.Feature(
+            npt,
+            {'plotid':-1})]);
+
+
+//create national boundaries for display purposes ONLY
+var selectFilter = ee.Filter.or(
+  ee.Filter.eq('COUNTRY_NA','Kenya'),
+  ee.Filter.eq('COUNTRY_NA','Ethiopia'),
+  ee.Filter.eq('COUNTRY_NA','Somalia'),
+  ee.Filter.eq('COUNTRY_NA','Tanzania'),
+  ee.Filter.eq('COUNTRY_NA','Uganda'),
+  ee.Filter.eq('COUNTRY_NA','Rwanda'),
+  ee.Filter.eq('COUNTRY_NA','Burundi'),
+  ee.Filter.eq('COUNTRY_NA','Eritrea'),
+  ee.Filter.eq('COUNTRY_NA','Djibouti')
+  );
+var zone = countries.filter(selectFilter);
+var area = zone.geometry();
+
+////////////////////////////basic UI///////////////////////////////
+
+// Make inset map to show location of selectd plot
+var locator = ui.Map()
+              .setControlVisibility(false)
+              .setOptions('hybrid');
+var createInset = function() {
+  var bounds = area.bounds();
+  locator.centerObject(bounds,3.5);
+  locator.addLayer(zone.style({color:'blue',fillColor:'00000000'}));
+  locator.add(ui.Label('Map Locator',{position:'top-right'}));
+};
+createInset();
+
+var inset = ui.Panel(
+  [locator],
+  ui.Panel.Layout.flow('horizontal'),
+  {width:'20%', height:'30%', backgroundColor:'#ffffff', position:'bottom-right'}
+  );
+
+//create side panel to carry information
+var infoPanel = ui.Panel(
+  [
+    ui.Label('Plot level canopy cover data',{fontSize:'14px',fontWeight:'bold'}),
+    ui.Label(
+    'Tool to collect woody canopy cover data from  classified worldview (WV) samples (100x100m).',
+    //+'A link to download data for completed plots, as a CSV file, is provided immediately upon survey of the first plot, and is continuously updated as you complete more plots.',
+    {fontSize:'12px', width:'95%'})
+    ],
+  ui.Panel.Layout.flow('vertical'),
+  {width:'25%', height:'100%', backgroundColor:'#ffffff'}
+  );
+  //create  map instance
+var map1 = ui.Map().setControlVisibility(true,true,true, true).setOptions('hybrid');
+
+
+//reset UI 
+ui.root.setLayout(ui.Panel.Layout.flow('horizontal'));
+ui.root.widgets().reset([map1,infoPanel]);
+
+map1.centerObject(npt,6);
+
+//////////////////////////////////////create maps///////////////////////////////////
+
+//create empty fc to be as seed for collecting output
+map1.layers().set(0,ui.Map.Layer(base,{},'filler',false));
+var gl = map1.drawingTools().setShown(false);
+var geo = coll1.geometry(1);
+geo.evaluate(
+  function(el){gl.addLayer([el], 'wv_scenes', 'yellow', true, true)});
+
+
+
+//create tools to assess individual locations  and record responses
+
+//lists to populate select widgets
+//extract id from plots to use as values in a "select" drop-down menu
+var sampled = segmented_areas.sort('plotid',true)
+var plotlist = sampled.reduceColumns(ee.Reducer.toList(),['plotid']).get('list') 
+print(plotlist)
+             
+
+var plot_dict = sampled.map(function(plot) {
+  var dict = {
+    value: plot.get('plotid'),
+    label: ee.Number(plot.get('plotid')).format('%4d'), 
+  };
+  return ee.Feature(plot.geometry(), dict);
+});
+
+var features = plot_dict.getInfo()['features'];
+var locs = [];
+for (var i = 0; i < features.length; i++) {
+  locs.push({
+    label: features[i]['properties']['label'],
+    value: features[i]['properties']['value']
+  });
+}
+//print(locs)
+//locs = locs.slice(1301,-1,1)
+//list of splots
+
+//select menu to choose location (will be disabled after first location is chosen)
+var loc = ui.Select(locs, 'select a plot')
+//create select menu for survey responses
+var wcValues = ee.List.sequence(0,100,1).add(9999).map(function(val){
+  return ee.Number(val).toInt().format()
+}).getInfo()
+
+  
+var survey1 =  ui.Select({
+             items: wcValues,
+            style: {width: '400px'}
+            }).setPlaceholder('select') ;
+
+var survey2 =  ui.Select({
+             items: wcValues,
+            style: {width: '400px'}
+            }).setPlaceholder('select') ;
+var survey3 =  ui.Select({
+             items: ['0', '1'],
+            style: {width: '400px'}
+            }).setPlaceholder('select') ;
+
+
+//button to save response
+var save  = ui.Button({label:'save responses',style:{fontSize:'16px',width:'200px'}})
+//Initially disable survey and next
+//survey1.setDisabled(true)
+survey2.setDisabled(true)
+survey3.setDisabled(true)
+save.setDisabled(true)
+
+//function to create grid plots
+var grid = require('users/savannalabnmsu/misc:makeGrid.js')
+//function to add legends
+var createLegend = require('users/savannalabnmsu/misc:classAreaLegend.js')
+
+var stretch = require('users/savannalabnmsu/collectPlotData_woodyCC:stretch_img_function.js')
+
+
+//select number of classes widget
+var numbers = ['2', '3', '4','5','6','7']  
+var classNumber 
+ = ui.Select({
+             items: numbers
+            });
+classNumber.setPlaceholder('select') 
+classNumber.setDisabled(true)
+ var selectClassPanel = ui.Panel([
+   ui.Label('choose number of classes'),
+   classNumber
+   ], ui.Panel.Layout.flow('vertical'), {width:'215px', height: '100px',backgroundColor:'ffffff', fontWeight:'bold'})
+
+//select method widget
+var methods = ['pixel classification','object classification']  
+var method
+ = ui.Select({
+             items: methods
+            });
+method.setPlaceholder('select method') 
+method.setDisabled(true)
+ var selectMethodPanel = ui.Panel([
+   ui.Label('choose a classification method'),
+   method
+   ], ui.Panel.Layout.flow('vertical'), {width:'215px', height: '100px',backgroundColor:'ffffff', fontWeight:'bold'})
+
+//create legend panel
+var legendPanel
+   = ui.Panel({
+  widgets:[ui.Label('Legend will appear here')],
+  style: {
+    padding: '8px',
+    position:'bottom-left'
+  }
+});
+map1.add(legendPanel);
+
+//check boxes to show hide map layers
+var cb_0 = ui.Checkbox({label:"3-band False Color", value:true, style:{fontSize:'14px', fontWeight:'bold'}})
+var cb_1 = ui.Checkbox({label:"NDVI", value: false, style:{fontSize:'14px', fontWeight:'bold'}})
+var cb_2 = ui.Checkbox({label:"Classified image", value:false, style:{fontSize:'14px', fontWeight:'bold'}})
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//callback function for starting location/location change
+loc.onChange(
+ function(val){
+    gl.clear();//clear geometry layers
+    method.items().reset(['null'])
+    method.setValue('null',false)
+    method.setDisabled(false);
+    method.items().reset(methods); 
+    
+    classNumber.items().reset(numbers);
+    classNumber.setDisabled(true);
+        
+    var feat = sampled.filter(ee.Filter.eq('plotid',val)).first();   
+    var coords = ee.Feature(feat).centroid(1).geometry().coordinates(); 
+    var pt =  ee.FeatureCollection([feat.set('centerLon',coords.get(0)).set('centerLat',coords.get(1))]);
+           
+    //sample relevant image data to display on plot
+   // var feat = ee.Feature(pt.first());//get the plot feature
+   // var ptLabel = ee.FeatureCollection([feat.centroid(1)]);//plot center point to be shown on inset/locator map
+
+    
+    //create plot
+    var plot = pt.geometry().buffer(50,null).bounds(null);
+    
+    
+    
+    //select and display image intersecting plot, and clip for unsupervised classification
+    var selected = coll1.filter(ee.Filter.eq('plotid',val)).first();
+    var date = ee.Date(selected.get('system:time_start')).format('MMM-dd-YYYY').getInfo();
+    
+    //map1.layers().set(1,ui.Map.Layer(sent2,{bands:['red','green','blue'],min:800,max:4000},'sentinel_2_rgb'))
+   
+    map1.centerObject(pt,20);
+    
+    
+    var stretched = ee.Image(stretch.stretchImage(selected,plot,2,98))
+          
+    var nd = stretched.select('nd');
+    //var cluster_train = plot_img.sample({scale:0.5,numPixels:500})
+   
+    map1.layers().set(1,ui.Map.Layer(stretched,{min:0,max:1, gamma:1.25},'base_vhr_image',true));
+    map1.layers().set(2,ui.Map.Layer(nd,{min:0,max:1,palette:['saddlebrown','yellow','green']},'base_ndvi',false))
+    
+    legendPanel.widgets().reset([]);
+    legendPanel.widgets().set(0,cb_0)
+    legendPanel.widgets().set(1,cb_1)
+    legendPanel.widgets().set(2,cb_2) 
+    cb_2.setValue(false)
+    cb_2.setDisabled(true)
+    
+
+    cb_0.onChange(function(checked) {
+       map1.layers().get(1).setShown(checked);
+      });
+    cb_1.onChange(function(checked) {
+       map1.layers().get(2).setShown(checked);
+      });
+
+    var classified1 = coll3.filter(ee.Filter.eq('plotid',val)).first().clip(plot).set('method','pixel classification')//.resample('bilinear')
+    var classified2 = coll2.filter(ee.Filter.eq('plotid',val)).first().clip(plot).set('method','object classification')//.resample('bilinear')
+    var classifieds = ee.ImageCollection([classified1,classified2])
+   
+    method.onChange(function(value){
+      
+      legendPanel.widgets().reset([]);
+      legendPanel.widgets().set(0,cb_0)
+      legendPanel.widgets().set(1,cb_1)
+      legendPanel.widgets().set(2,cb_2) 
+      
+      
+      
+      cb_2.setValue(false)
+      cb_2.setDisabled(true)
+      classNumber.items().reset(['1'])
+      classNumber.setValue('1',false)
+      classNumber.setDisabled(false);
+      classNumber.items().reset(numbers); 
+      
+      var classified = classifieds.filter(ee.Filter.eq('method',value)).first()
+      var areaVals = ee.FeatureCollection(areas.filter(ee.Filter.eq('method',value)).first())
+      print(areaVals)
+      //plot_img = plot_img.addBands(nd)
+      // function to run when slider value changes
+      classNumber.onChange(function(value){
+         cb_2.setDisabled(false)
+         var n = ee.Number.parse(value)
+         var name = 'classes'+value
+         
+         var class_image = classified.select(name)
+     
+         var class_areas = areaVals.filter(ee.Filter.eq('plotid',val)).first().getString(name).decodeJSON() 
+         print(name,class_areas)
+         var palette = ee.List([
+           'blue','red','yellow','green','cyan','orange','black','saddlebrown','grey','purple'
+             ]).slice(0,n).getInfo()
+         var class_values = ee.List.sequence(0,n.subtract(1),1);
+           var class_names = class_values.map(function(i){return ee.String('class').cat(ee.Number(i).format('%01d'))})
+         map1.layers().set(3,
+           ui.Map.Layer(
+            class_image, 
+           {min: class_values.get(0).getInfo(), max: class_values.get(-1).getInfo(), palette: palette},
+            'classified'
+          ));
+    
+    
+      
+         cb_2.onChange(function(checked) {
+           map1.layers().get(3).setShown(checked);
+          });
+         cb_2.setValue(true)
+      
+     
+       var legend = createLegend.makeLegend(class_image,class_values.getInfo(),class_names.getInfo(),class_areas.getInfo(),palette,'% Cover') 
+       legendPanel.widgets().set(3,legend)
+       survey1.setDisabled(false)
+       survey2.setDisabled(false)
+       survey3.setDisabled(false)
+       survey1.items().reset(wcValues) ;
+       survey2.items().reset(wcValues) ;
+       survey3.items().reset(['0','1']) ;
+       save.setDisabled(false)
+       map1.layers().set(4,ui.Map.Layer(ee.FeatureCollection([plot]).style({color:'000000',fillColor:'ffffff00',width:5}),{},'plot',true))
+       map1.layers().set(5,ui.Map.Layer(pt,{},'current point',false))//to retreive and add to cummulative
+      })
+   
+    //over lay plot markings
+    map1.layers().set(4,ui.Map.Layer(ee.FeatureCollection([plot]).style({color:'000000',fillColor:'ffffff00',width:5}),{},'plot',true))
+    map1.layers().set(5,ui.Map.Layer(pt,{},'current point',false))//to retreive and add to cummulative
+  
+   //indicate plot location on locator map
+    //locator.layers().set(1,ui.Map.Layer(pt,{},'plot',true));
+    locator.layers().set(1,ui.Map.Layer(pt.draw('red',5)));
+    
+    map1.widgets().set(1,ui.Label('plot #'+val+': Image acquired on '+date,{position:'top-center'}))
+    
+    survey2.items().reset(wcValues) ;
+    survey3.items().reset(['0','1']) ;
+    //survey2.setValue('-9999')
+    //survey.setDisabled(true)//enable survey 1 
+    survey2.setDisabled(true)//enable survey 2 
+    survey3.setDisabled(true)
+    save.setDisabled(true);
+  });
+  
+})
+
+save.onClick(function(){
+    var answer1 = ee.Number.parse(survey1.getValue()) 
+    var answer2 = ee.Number.parse(survey2.getValue())
+    var answer3 = ee.Number.parse(survey3.getValue()) 
+    var newfc = ee.FeatureCollection(map1.layers().get(5).getEeObject())
+                    .map(function(f){
+                      return f//.set('class_result',answer1)
+                               .set('woodycover 1',answer1)
+                               .set('woodycover 2',answer2)
+                               .set('farm_fallow',answer3)
+                               
+                    })
+                  
+    //var current = ee.FeatureCollection(map1.layers().get(1).get('eeObject'));
+    var old = ee.FeatureCollection(map1.layers().get(0).getEeObject());//first one will be a nodata placeholder. merged into new ones 
+    var cummulative = ee.FeatureCollection([old,newfc]).flatten();
+    print(cummulative)  
+    map1.layers().set(0,ui.Map.Layer(cummulative,{},'cummulative',false));//cummulatively merge old into new
+    //get output featurecollection from list of dictionary values 
+    var outputfc = cummulative.filterMetadata('plotid','greater_than',0)
+    
+    //get max and min plot/location id for filename 
+    var max = ee.Number(outputfc.reduceColumns(ee.Reducer.max(),['plotid']).get('max')).format();
+    var min = ee.Number(outputfc.reduceColumns(ee.Reducer.min(),['plotid']).get('min')).format();
+    var outputName = ee.String('plotid_').cat(min).cat('_').cat(max)
+    print(outputName)
+    //file download params
+    var dParams = {
+      format:'csv',
+      selectors:['plotid','centerLat','centerLon',
+      //'class_result',
+      'woodycover 1','woodycover 2','farm_fallow'],
+      filename:outputName.getInfo()
+    }
+    print('output collection:',outputfc);
+    //set download link for output in tool panel
+    urlPanel.widgets().set(0,ui.Label('Click to download data for completed plots',{fontSize:'16px',fontWeight:'bold'},outputfc.getDownloadURL(dParams)))
+    //set downlink to output
+  
+    //get current plot id
+    var id = newfc.first().get('plotid')
+    print(id)
+    var pos = ee.List(plotlist).indexOf(id); 
+    print(pos);
+    loc.setValue(ee.List(plotlist).get(pos.add(1)).getInfo());
+    
+    survey1.items().reset(wcValues) ;
+    survey2.items().reset(wcValues) ;
+    survey3.items().reset(['0','1']) ;
+    //survey2.setValue('-9999')
+    //survey.setDisabled(true)//enable survey 1 
+    survey2.setDisabled(true);//enable survey 2 
+    survey3.setDisabled(true);
+    save.setDisabled(true);
+});  
+
+//other info widgets
+
+var question1 = ui.Label(
+  "Percent woody plant cover (First estimate). Enter 9999 if poor quality imagery or unclear classification result.",
+  {fontWeight:'bold',fontSize:'12px'}
+  );
+ 
+var question2 = ui.Label(
+  "Percent woody plant cover (Second estimate). Repeat same value as first estimate if not different.",
+  {fontWeight:'bold',fontSize:'12px'}
+  ); 
+  
+var question3 = ui.Label(
+  "Does the plot include agriculture or Fallow land? (enter yes=1/n=0). Fallow land will look an agricultural area but without active cultivation or growing crops ",
+  {fontWeight:'bold',fontSize:'12px'}
+  )   ;
+  
+var note = ui.Label(
+  "Note: Colors are not consistent for class of interest (woody cover). Use transparency slide in the layers widget (top right) to infer class from base imagery.",
+  {fontWeight:'bold',fontSize:'12px'}
+  );
+var urlPanel = ui.Panel([ui.Label('*Download link will become active as you complete first plot survey.')]);//panel to post download url 
+var toolPanel  = 
+ui.Panel(
+    [
+      ui.Label('Choose a starting location',{fontWeight:'bold',fontSize:'12px'}),
+      loc,
+      //question1,
+     // survey1,
+     selectMethodPanel,
+     selectClassPanel,
+      question1,
+      survey1,
+      question2,
+      survey2,
+      question3,
+      survey3,
+      save,
+      note,
+      urlPanel,
+      ],
+    'flow'
+    );
+infoPanel.add(toolPanel) ;
+map1.add(inset)
+
+ 
+
